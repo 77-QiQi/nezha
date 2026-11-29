@@ -3,7 +3,9 @@ package ddns
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -97,10 +99,19 @@ func TestSplitDomainSOA(t *testing.T) {
 }
 
 type MockSetter struct {
-	Records        []libdns.Record
-	SetCalled      bool
-	DelCalled      bool
-	DeletedRecords []libdns.Record
+	Records         []libdns.Record
+	ExistingRecords []libdns.Record
+	GetCalled       bool
+	GetCalls        int
+	SetCalled       bool
+	DelCalled       bool
+	DeletedRecords  []libdns.Record
+}
+
+func (m *MockSetter) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
+	m.GetCalled = true
+	m.GetCalls++
+	return m.ExistingRecords, nil
 }
 
 func (m *MockSetter) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
@@ -333,5 +344,99 @@ func TestUpdateDomainStopsOnceRevoked(t *testing.T) {
 
 	if len(mockSetter.Records) != 1 {
 		t.Fatalf("expected the update to stop after the call during which it was revoked, got %d vendor calls", len(mockSetter.Records))
+	}
+}
+
+// resetCloudflareCache clears the package-level Cloudflare record cache so that
+// tests do not observe entries written by other tests.
+func resetCloudflareCache() {
+	cfCacheMux.Lock()
+	cfRecordCache = make(map[string]cfRecordCacheEntry)
+	cfCacheMux.Unlock()
+}
+
+func newCloudflareProvider(setter libdns.RecordSetter) *Provider {
+	return &Provider{
+		DDNSProfile: &model.DDNSProfile{
+			ID:         1,
+			MaxRetries: 1,
+			Provider:   model.ProviderCloudflare,
+		},
+		IPAddrs: &model.IP{},
+		Setter:  setter,
+	}
+}
+
+// Only records whose name and type match the request may be deleted; records
+// with the same name but a different type, or a different name, must be kept.
+func TestCloudflareSpecialDeletion(t *testing.T) {
+	resetCloudflareCache()
+
+	mockSetter := &MockSetter{
+		ExistingRecords: []libdns.Record{
+			libdns.Address{Name: "sub", IP: netip.MustParseAddr("1.2.3.4")},
+			libdns.Address{Name: "www", IP: netip.MustParseAddr("1.2.3.5")},
+			libdns.Address{Name: "sub", IP: netip.MustParseAddr("2001:db8::1")},
+		},
+	}
+	provider := newCloudflareProvider(mockSetter)
+
+	err := provider.deleteDomainRecord(context.Background(), "sub", "example.com", "A")
+	if err != nil {
+		t.Fatalf("unexpected error for Cloudflare special deletion: %v", err)
+	}
+
+	if !mockSetter.GetCalled {
+		t.Fatalf("expected GetRecords to have been called for Cloudflare special flow")
+	}
+
+	if !mockSetter.DelCalled {
+		t.Fatalf("expected DeleteRecords to have been called for Cloudflare special flow")
+	}
+
+	if len(mockSetter.DeletedRecords) != 1 {
+		t.Fatalf("expected exactly 1 record matched for deletion, got %d", len(mockSetter.DeletedRecords))
+	}
+
+	rr := mockSetter.DeletedRecords[0].RR()
+	if rr.Name != "sub" || rr.Type != "A" {
+		t.Fatalf("expected the sub A record to be deleted, got Name=%s, Type=%s", rr.Name, rr.Type)
+	}
+}
+
+// Repeated lookups within the TTL must reuse the cached list, and a successful
+// deletion must invalidate it so the next lookup reads the zone again.
+func TestCloudflareRecordCacheHitAndInvalidation(t *testing.T) {
+	resetCloudflareCache()
+
+	mockSetter := &MockSetter{
+		ExistingRecords: []libdns.Record{
+			libdns.Address{Name: "sub", IP: netip.MustParseAddr("1.2.3.4")},
+		},
+	}
+	provider := newCloudflareProvider(mockSetter)
+	ctx := context.Background()
+
+	for i := 0; i < 2; i++ {
+		if _, err := getCachedCloudflareRecords(ctx, mockSetter, provider.GetProfileID(), "example.com"); err != nil {
+			t.Fatalf("unexpected error reading cached records: %v", err)
+		}
+	}
+	if mockSetter.GetCalls != 1 {
+		t.Fatalf("expected 1 GetRecords call for repeated lookups within TTL, got %d", mockSetter.GetCalls)
+	}
+
+	if err := provider.deleteDomainRecord(ctx, "sub", "example.com", "A"); err != nil {
+		t.Fatalf("unexpected error for Cloudflare special deletion: %v", err)
+	}
+	if mockSetter.GetCalls != 1 {
+		t.Fatalf("expected deletion to reuse the cached list, got %d GetRecords calls", mockSetter.GetCalls)
+	}
+
+	if _, err := getCachedCloudflareRecords(ctx, mockSetter, provider.GetProfileID(), "example.com"); err != nil {
+		t.Fatalf("unexpected error reading records after deletion: %v", err)
+	}
+	if mockSetter.GetCalls != 2 {
+		t.Fatalf("expected cache to be invalidated after deletion, got %d GetRecords calls", mockSetter.GetCalls)
 	}
 }
