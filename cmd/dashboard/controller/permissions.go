@@ -201,6 +201,69 @@ func denyListCoversAllOwnerServersOutsidePATWhitelist(c *gin.Context, ownerUID u
 	return model.DenyListSafeForLimitedPAT(tok, ownerUID, denyIDs)
 }
 
+// limitedPATCoverAllTargets freezes a *CoverAll write by a server-limited PAT
+// into the explicit list of servers it reaches at write time. Call it only
+// after the deny-list passed assertPATCoverFanoutWithinWhitelist. ok is false
+// for dashboard sessions and unscoped PATs, which keep dynamic CoverAll.
+//
+// GHSA-53gj-x4j5-53vc: the write-time deny-list check cannot see servers added
+// later, and the runtime has no PAT context. Storing CoverAll for a limited PAT
+// let a later server outside its whitelist run the cron command.
+func limitedPATCoverAllTargets(c *gin.Context, ownerUID uint64, denyServers []uint64) (targets []uint64, ok bool) {
+	if !patHasServerWhitelist(c) {
+		return nil, false
+	}
+	return model.CoverAllTargetsForLimitedPAT(patAccessorFromContext(c), ownerUID, denyServers)
+}
+
+// pinCronCoverAllForLimitedPAT stores a limited PAT's CronCoverAll as
+// CronCoverIgnoreAll with an explicit allow-list (GHSA-53gj-x4j5-53vc).
+func pinCronCoverAllForLimitedPAT(c *gin.Context, cover uint8, servers []uint64, ownerUID uint64) (uint8, []uint64) {
+	if cover != model.CronCoverAll {
+		return cover, servers
+	}
+	targets, ok := limitedPATCoverAllTargets(c, ownerUID, servers)
+	if !ok {
+		return cover, servers
+	}
+	return model.CronCoverIgnoreAll, targets
+}
+
+// pinServiceCoverAllForLimitedPAT is the service-monitor analogue.
+func pinServiceCoverAllForLimitedPAT(c *gin.Context, ss *model.Service) {
+	if ss.Cover != model.ServiceCoverAll {
+		return
+	}
+	targets, ok := limitedPATCoverAllTargets(c, ss.GetUserID(), skipServersToDenyList(ss.SkipServers))
+	if !ok {
+		return
+	}
+	ss.Cover = model.ServiceCoverIgnoreAll
+	ss.SkipServers = make(map[uint64]bool, len(targets))
+	for _, id := range targets {
+		ss.SkipServers[id] = true
+	}
+}
+
+// pinAlertRuleCoverAllForLimitedPAT is the alert-rule analogue. A pinned
+// rule matters because alert-trigger crons run on the server that fired it.
+func pinAlertRuleCoverAllForLimitedPAT(c *gin.Context, r *model.AlertRule) {
+	for _, rule := range r.Rules {
+		if rule == nil || rule.Cover != model.RuleCoverAll {
+			continue
+		}
+		targets, ok := limitedPATCoverAllTargets(c, r.GetUserID(), skipServersToDenyList(rule.Ignore))
+		if !ok {
+			return
+		}
+		rule.Cover = model.RuleCoverIgnoreAll
+		rule.Ignore = make(map[uint64]bool, len(targets))
+		for _, id := range targets {
+			rule.Ignore[id] = true
+		}
+	}
+}
+
 // coverMode 抽象「cover 字段在 dispatch 时如何解读 servers 字段」。
 //
 // 写侧 rejectImplicit* 与运行时 manual/batch-delete 入口共用同一条 PAT 收口
@@ -556,10 +619,42 @@ func assertOwnsNotificationGroup(c *gin.Context, groupID uint64) error {
 
 	var ng model.NotificationGroup
 	if err := singleton.DB.First(&ng, groupID).Error; err != nil {
-		return singleton.Localizer.ErrorT("notification group id %d does not exist", groupID)
+		return missingResourceError(c, singleton.Localizer.ErrorT("notification group id %d does not exist", groupID))
 	}
 	if !ng.HasPermission(c) {
 		return singleton.Localizer.ErrorT("permission denied")
+	}
+	return nil
+}
+
+// missingResourceError answers a lookup by ID that found nothing. Members
+// get the "permission denied" they get for another user's resource: a
+// distinct "does not exist" told them which IDs of every resource type exist
+// across tenants (GHSA-xv92-r6x5-v8w5). Administrators see every resource, so
+// they keep the precise error. adminErr stays a literal ErrorT call at each
+// caller so the message is still extracted for translation.
+func missingResourceError(c *gin.Context, adminErr error) error {
+	if callerIsAdmin(c) {
+		return adminErr
+	}
+	return singleton.Localizer.ErrorT("permission denied")
+}
+
+// checkTriggerTaskReferences refuses trigger task IDs that do not exist.
+// CronShared.CheckPermission skips unknown IDs, so an unknown ID was saved
+// while another user's was refused, which told members which cron IDs exist
+// (GHSA-xv92-r6x5-v8w5). IDs the record already stored are kept: deleting a
+// cron leaves its ID behind and SendTriggerTasks skips it, and the record
+// must stay editable. Run it next to CheckPermission, which handles the IDs
+// that exist.
+func checkTriggerTaskReferences(c *gin.Context, stored []uint64, lists ...[]uint64) error {
+	for _, list := range lists {
+		for _, id := range list {
+			if _, ok := singleton.CronShared.Get(id); ok || slices.Contains(stored, id) {
+				continue
+			}
+			return missingResourceError(c, singleton.Localizer.ErrorT("task id %d does not exist", id))
+		}
 	}
 	return nil
 }

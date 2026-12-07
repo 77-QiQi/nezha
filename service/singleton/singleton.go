@@ -1,6 +1,7 @@
 package singleton
 
 import (
+	"context"
 	_ "embed"
 	"iter"
 	"log"
@@ -95,6 +96,9 @@ func InitDBFromPath(path string) error {
 	if Conf.Debug {
 		DB = DB.Debug()
 	}
+	if err := enableIncrementalVacuumOnNewDB(context.Background()); err != nil {
+		log.Printf("NEZHA>> SQLite: could not enable incremental auto_vacuum on the new database: %v", err)
+	}
 	// Tokens issued before api_tokens.user_version existed inherit the owner's
 	// current version, so an upgrade keeps them valid until the next credential change.
 	backfillAPITokenUserVersion := DB.Migrator().HasTable(&model.APIToken{}) && !DB.Migrator().HasColumn(&model.APIToken{}, "user_version")
@@ -104,7 +108,7 @@ func InitDBFromPath(path string) error {
 		model.NAT{}, model.DDNSProfile{}, model.NotificationGroupNotification{},
 		model.WAF{}, model.Oauth2Bind{}, model.ServerTransfer{}, model.JWTSession{},
 		model.APIToken{}, model.MCPAuditLog{}, model.OnlineSession{},
-		model.MCPOAuthClient{}, model.MCPOAuthCode{}, model.MCPOAuthGrant{})
+		model.MCPOAuthClient{}, model.MCPOAuthCode{}, model.MCPOAuthGrant{}, model.ServerSnapshot{})
 	if err != nil {
 		return err
 	}
@@ -168,7 +172,6 @@ func RecordTransferHourlyUsage(servers ...*model.Server) {
 	now := time.Now()
 	nowTrimSeconds := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
 
-	var txs []model.Transfer
 	var slist iter.Seq[*model.Server]
 	if len(servers) > 0 {
 		slist = slices.Values(servers)
@@ -176,24 +179,92 @@ func RecordTransferHourlyUsage(servers ...*model.Server) {
 		slist = utils.Seq2To1(ServerShared.Range)
 	}
 
+	// Serialized with snapshot writes and Agent restarts: the transfer
+	// snapshots in memory only move on once the traffic up to them is recorded,
+	// and nothing persists them in between.
+	transferBaselineMu.Lock()
+	defer transferBaselineMu.Unlock()
+
+	var records []hourlyRecord
 	for server := range slist {
-		_, _, deltaIn, deltaOut := server.TransferDeltaAndAdvance()
-		tx := model.Transfer{
-			ServerID: server.ID,
-			In:       deltaIn,
-			Out:      deltaOut,
-		}
-		if tx.In == 0 && tx.Out == 0 {
+		advance, runtime, ok := server.PeekTransferAdvance()
+		if !ok {
 			continue
 		}
-		tx.CreatedAt = nowTrimSeconds
-		txs = append(txs, tx)
+		moved := advance.PrevIn != advance.In || advance.PrevOut != advance.Out
+		if !moved && runtime.Revision == 0 {
+			continue
+		}
+		// The moved transfer snapshots are persisted with the traffic they
+		// account for: restoring older ones would record it again.
+		runtime.Revision = model.NextServerSnapshotRevision()
+		record := hourlyRecord{server: server, advance: advance, snapshot: buildServerSnapshot(server.ID, runtime)}
+		if advance.DeltaIn != 0 || advance.DeltaOut != 0 {
+			record.transfer = &model.Transfer{Common: model.Common{CreatedAt: nowTrimSeconds}, ServerID: server.ID, In: advance.DeltaIn, Out: advance.DeltaOut}
+		}
+		records = append(records, record)
 	}
-
-	if len(txs) == 0 {
+	if len(records) == 0 {
 		return
 	}
-	log.Printf("NEZHA>> Saved traffic metrics to database. Affected %d row(s), Error: %v", len(txs), DB.Create(txs).Error)
+
+	// One transaction for all servers; if it fails, one per server, so that a
+	// server whose record cannot be written does not hold back the others.
+	saved, err := records, writeHourlyRecords(records)
+	if err != nil {
+		log.Printf("NEZHA>> Failed to save traffic metrics in one batch, saving them per server: %v", err)
+		saved = nil
+		for _, record := range records {
+			if err := writeHourlyRecords([]hourlyRecord{record}); err != nil {
+				log.Printf("NEZHA>> Failed to save traffic metrics of server %d: %v", record.server.ID, err)
+				continue
+			}
+			saved = append(saved, record)
+		}
+	}
+	transfers := 0
+	for _, record := range saved {
+		// Later snapshot writes must carry a newer revision than the one just
+		// written, even where the snapshots did not move.
+		if !record.server.ApplyTransferAdvance(record.advance) {
+			record.server.TouchSnapshot()
+		}
+		if record.transfer != nil {
+			transfers++
+		}
+	}
+	// What was not saved did not move: the next record includes it.
+	if transfers > 0 || len(saved) < len(records) {
+		log.Printf("NEZHA>> Saved traffic metrics to database. Affected %d row(s), %d server(s) failed", transfers, len(records)-len(saved))
+	}
+}
+
+// hourlyRecord is the traffic of a server since its transfer snapshots and the
+// snapshot that moves them, written together.
+type hourlyRecord struct {
+	server   *model.Server
+	advance  model.TransferAdvance
+	transfer *model.Transfer
+	snapshot model.ServerSnapshot
+}
+
+func writeHourlyRecords(records []hourlyRecord) error {
+	var transfers []model.Transfer
+	snapshots := make([]model.ServerSnapshot, 0, len(records))
+	for _, record := range records {
+		if record.transfer != nil {
+			transfers = append(transfers, *record.transfer)
+		}
+		snapshots = append(snapshots, record.snapshot)
+	}
+	return DB.Transaction(func(db *gorm.DB) error {
+		if len(transfers) > 0 {
+			if err := db.Create(transfers).Error; err != nil {
+				return err
+			}
+		}
+		return upsertServerSnapshots(db, snapshots)
+	})
 }
 
 func PersistTransfer(transfer model.Transfer) error {
@@ -295,18 +366,21 @@ func CleanMonitorHistory() {
 	}
 }
 
-// PerformMaintenance 执行系统维护（SQLite VACUUM 和 TSDB 维护）
-func PerformMaintenance() {
+// PerformMaintenance 执行系统维护（SQLite 按需回收空闲页和 TSDB 维护）
+// It returns ErrDatabaseBusy without doing anything while a service history
+// cleanup or another maintenance is running.
+func PerformMaintenance() error {
+	if !dbMaintenanceMu.TryLock() {
+		log.Println("NEZHA>> System maintenance skipped: another database maintenance is in progress")
+		return ErrDatabaseBusy
+	}
+	defer dbMaintenanceMu.Unlock()
 	log.Println("NEZHA>> Starting system maintenance...")
 
-	// 1. SQLite 维护
+	// 1. SQLite 维护：按空闲页决定跳过、增量 vacuum 或短时 VACUUM，
+	// 不再无条件执行会长时间锁库的整库 VACUUM（见 maintainSQLite）。
 	if DB != nil {
-		log.Println("NEZHA>> SQLite: Starting VACUUM...")
-		if err := DB.Exec("VACUUM").Error; err != nil {
-			log.Printf("NEZHA>> SQLite: VACUUM failed: %v", err)
-		} else {
-			log.Println("NEZHA>> SQLite: VACUUM completed")
-		}
+		maintainSQLite(context.Background())
 	}
 
 	// 2. TSDB 维护
@@ -315,6 +389,7 @@ func PerformMaintenance() {
 	}
 
 	log.Println("NEZHA>> System maintenance completed")
+	return nil
 }
 
 // IPDesensitize 根据设置选择是否对IP进行打码处理 返回处理后的IP(关闭打码则返回原IP)
